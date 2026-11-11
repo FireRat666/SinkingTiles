@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://sink.firer.at/sitemap.xml
