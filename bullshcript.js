@@ -458,6 +458,23 @@
     const PANEL_BG = '#1a1c29';
     const roundCorners = { borderTopLeftRadius: '10px', borderTopRightRadius: '10px', borderBottomRightRadius: '10px', borderBottomLeftRadius: '10px' };
 
+    // FireRat's shared (i) info button (credits, setup guide, donate) in a panel's top right corner.
+    // Optional: if game-info.js doesn't load within a few seconds, there's no button.
+    async function addInfoButton(opts) {
+        const gameInfo = window.FireGameInfo || await new Promise((resolve) => {
+            const s = document.createElement('script');
+            s.src = 'https://donate.firer.at/game-info.js';
+            s.onload = () => resolve(window.FireGameInfo || null);
+            s.onerror = () => { console.log('No info button: game-info.js did not load'); resolve(null); };
+            setTimeout(() => resolve(window.FireGameInfo || null), 5000);
+            document.head.appendChild(s);
+        });
+        if (!gameInfo) return;
+        try {
+            await gameInfo.attach({ anchorScale: 1, game: 'Sinking Tiles', guideUrl: 'https://sink.firer.at/', ...opts });
+        } catch (e) { console.log('Sinking Tiles' + ': could not add the info button: ' + (e && e.message || e)); }
+    }
+
     async function makePanel(name, parent, pos, rot, size, scale, rootStyles) {
         const obj = await new BS.GameObject({ name, parent, localPosition: pos, localEulerAngles: rot, localScale: scale || v3(1, 1, 1) }).Async();
         const panel = await obj.AddComponent(new BS.BanterUI(new BS.Vector2(size[0], size[1]), false));
@@ -523,6 +540,7 @@
             "- Start Now: skip the countdown.  Reset: end the game.\n" +
             "- Claim Host: take over if the host has left.",
             { fontSize: '18px' });
+        addInfoButton({ panel: rules.panel, root: rules.root, anchor: rules.obj, panelPixels: [630, 430], mount: { parent: floor, position: [-12, 2.7, 0], parentScale: 1 } });
 
         // Player controls
         const controls = await makePanel("STControlsUI", floor, v3(0, 1.1, 3), v3(0, 0, 0), [560, 90], null, { flexDirection: 'row' });
