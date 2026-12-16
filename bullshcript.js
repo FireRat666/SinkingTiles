@@ -4,7 +4,7 @@
     // --- Configuration ---
     const STATE_KEY = "sinking_tiles_state_v2";
     const STATS_PREFIX = "st_user:";   // per-user stats (kept from the old version)
-    const JOIN_PREFIX = "st_join:";    // "1" = wants to play the next game
+    const JOIN_PREFIX = "st_join:";    // "1" = standing on the JOIN pad (wants to play the next game)
     const SUNK_PREFIX = "st_sunk:";    // {g: gameId, t: [tile indexes]} tiles this player sank
     const OUT_PREFIX = "st_out:";      // gameId the player fell out of
 
@@ -16,6 +16,14 @@
     const LAYER_GAP = 5;
     const HALF = 12;
     const LOBBY = { x: 0, y: 0.1, z: -40 };
+    // Two pads on the lobby floor (x, z from the lobby centre). Stand on JOIN to be in the next game.
+    // SPECTATE is where you're sent after falling, so you don't end up in the next game by accident.
+    const PAD_SIZE = 4;
+    const PADS = {
+        join: { x: -5, z: 0, color: [0.1, 0.75, 0.2, 1] },
+        spectate: { x: 5, z: 0, color: [0.2, 0.4, 0.9, 1] }
+    };
+    const SPECTATE_POS = { x: LOBBY.x + PADS.spectate.x, y: LOBBY.y, z: LOBBY.z + PADS.spectate.z };
 
     const LAYER_OPTIONS = [1, 3, 5];
     const SINK_OPTIONS = [500, 700, 1000];
@@ -26,7 +34,8 @@
     const TICK_URL = "https://audiofiles.firer.at/mp3/Tick.mp3";
 
     const TIMINGS = {
-        LOBBY_COUNTDOWN: 10000,
+        LOBBY_COUNTDOWN: 10000,  // from the first player stepping on the JOIN pad
+        HOST_COUNTDOWN: 5000,    // what the host's START button shortens it to
         GET_READY: 4000,
         GAME_OVER: 6000,
         MAX_GAME: 10 * 60 * 1000,
@@ -52,7 +61,10 @@
     let isMuted = false;
     let audio = null;
 
-    const ui = { statusLabels: [], sizeBtn: null, joinBtn: null, muteBtn: null, hostObj: null, hostRoot: null, layersBtn: null, sinkBtn: null, startBtn: null, board: null, tabs: {}, tab: "wins", hostVisible: null };
+    let lastJoinSent;          // what we last wrote to JOIN_PREFIX + uid
+    const padLabels = {};
+
+    const ui = { statusLabels: [], sizeBtn: null, muteBtn: null, hostObj: null, hostRoot: null, layersBtn: null, sinkBtn: null, startBtn: null, board: null, tabs: {}, tab: "wins", hostVisible: null };
     const textCache = new Map();
 
     // --- Utils ---
@@ -256,9 +268,28 @@
     }
 
     // --- Per-tick: sink the tile you're on (even if you never move), and detect falls ---
+    // Which lobby pad you're standing on, if any.
+    function localPad() {
+        const p = localPose;
+        if (!p) return null;
+        const dy = p.y - LOBBY.y;
+        if (dy < -1 || dy > 2.8) return null; // desktop reports ~feet, VR the real head
+        for (const [id, pad] of Object.entries(PADS)) {
+            if (Math.abs(p.x - (LOBBY.x + pad.x)) <= PAD_SIZE / 2 && Math.abs(p.z - (LOBBY.z + pad.z)) <= PAD_SIZE / 2) return id;
+        }
+        return null;
+    }
+
+    const toSpectate = () => scene.TeleportTo(v3(SPECTATE_POS.x, SPECTATE_POS.y, SPECTATE_POS.z), 0, true);
+
     function tick() {
         const me = localUid();
         if (!me || !localPose) return;
+        const join = localPad() === "join" ? "1" : "0";
+        if (join !== lastJoinSent) {
+            lastJoinSent = join;
+            scene.SetPublicSpaceProps({ [JOIN_PREFIX + me]: join });
+        }
         const playing = (gameState.players || []).includes(me) && !wasOut;
 
         if (gameState.status === "ACTIVE" && playing) {
@@ -289,7 +320,7 @@
             }
         } else if (localPose.y < -20) {
             // Anyone falling for any other reason goes back to the lobby.
-            scene.TeleportTo(v3(LOBBY.x, LOBBY.y, LOBBY.z), 0, true);
+            toSpectate();
         }
     }
 
@@ -303,7 +334,7 @@
         scene.SetPublicSpaceProps({ [OUT_PREFIX + me]: String(gameState.gameId) });
         updateMyStats({ fall: true, survived });
         play();
-        scene.TeleportTo(v3(LOBBY.x, LOBBY.y, LOBBY.z), 0, true);
+        toSpectate();
     }
 
     function updateMyStats({ fall, win, survived, gameId }) {
@@ -378,7 +409,6 @@
                 const c = tileCentre(g, spot.x, spot.z);
                 const yaw = ((Math.atan2(-c.x, -c.z) * 180 / Math.PI) + 360) % 360; // face the middle
                 scene.TeleportTo(v3(c.x, layerTopY(0) + 0.3, c.z), yaw, true);
-                scene.SetPublicSpaceProps({ [JOIN_PREFIX + me]: "0" });
             }
             play();
         }
@@ -397,7 +427,7 @@
             }
         }
         if (s.status === "LOBBY" && prev.status !== "LOBBY") {
-            if ((prev.players || []).includes(me) && !wasOut) scene.TeleportTo(v3(LOBBY.x, LOBBY.y, LOBBY.z), 0, true);
+            if ((prev.players || []).includes(me) && !wasOut) toSpectate();
             activeStartLocal = 0;
             resetTiles();
         }
@@ -423,11 +453,11 @@
 
         switch (gameState.status) {
             case "LOBBY":
-                if (joined.length > 0) setState({ status: "COUNTDOWN", players: joined, winner: null });
+                if (joined.length > 0) setState({ status: "COUNTDOWN", players: joined, winner: null, countdownMs: TIMINGS.LOBBY_COUNTDOWN });
                 break;
             case "COUNTDOWN":
                 if (joined.length === 0) setState({ status: "LOBBY", players: [] });
-                else if (elapsed >= TIMINGS.LOBBY_COUNTDOWN) startGame(joined);
+                else if (elapsed >= countdownMs()) startGame(joined);
                 else if (joined.join() !== (gameState.players || []).join()) setState({ players: joined }, false); // keep the countdown running
                 break;
             case "STARTING":
@@ -448,6 +478,8 @@
                 setState({ status: "LOBBY", players: [] });
         }
     }
+
+    const countdownMs = () => gameState.countdownMs || TIMINGS.LOBBY_COUNTDOWN;
 
     function startGame(uids) {
         setState({ status: "STARTING", gameId: now(), players: uids.slice().sort(), winner: null });
@@ -528,7 +560,7 @@
         const rules = await makePanel("STRulesUI", floor, v3(-12, 2.7, 0), v3(0, -90, 0), [630, 430], null, { justifyContent: 'flex-start' });
         await makeLabel(rules.panel, rules.root, "HOW TO PLAY", { fontSize: '28px', color: '#ffcc00', marginBottom: '14px' });
         await makeLabel(rules.panel, rules.root,
-            "1. Press JOIN GAME. The game starts 10 seconds after the first player joins.\n" +
+            "1. Stand on the green JOIN pad to play. The game starts 10 seconds after the\n   first player steps on it, with everyone still on the pad. Anywhere else, you watch.\n" +
             "2. Every tile you stand on turns grey and drops away, even if you stand still.\n" +
             "3. Keep moving! Fall through a hole and you land on the layer below.\n" +
             "4. Fall through the bottom layer and you're out.\n" +
@@ -537,18 +569,13 @@
             "- Layers: 1, 3 or 5 layers of tiles.\n" +
             "- Tiles: big 8x8 tiles or small 12x12 tiles.\n" +
             "- Sink: how fast a stepped-on tile drops.\n" +
-            "- Start Now: skip the countdown.  Reset: end the game.\n" +
+            "- Start: cut the countdown to 5 seconds.  Reset: end the game.\n" +
             "- Claim Host: take over if the host has left.",
             { fontSize: '18px' });
         addInfoButton({ panel: rules.panel, root: rules.root, anchor: rules.obj, panelPixels: [630, 430], mount: { parent: floor, position: [-12, 2.7, 0], parentScale: 1 } });
 
         // Player controls
-        const controls = await makePanel("STControlsUI", floor, v3(0, 1.1, 3), v3(0, 0, 0), [560, 90], null, { flexDirection: 'row' });
-        ui.joinBtn = await makeButton(controls.panel, controls.root, "JOIN GAME", '#0080ff', () => {
-            const me = localUid();
-            const joined = pub()[JOIN_PREFIX + me] === "1";
-            scene.SetPublicSpaceProps({ [JOIN_PREFIX + me]: joined ? "0" : "1" });
-        });
+        const controls = await makePanel("STControlsUI", floor, v3(0, 1.1, 3), v3(0, 0, 0), [400, 90], null, { flexDirection: 'row' });
         ui.muteBtn = await makeButton(controls.panel, controls.root, "SOUND: ON", '#8033cc', () => {
             isMuted = !isMuted;
             setText(ui.muteBtn, "mute", isMuted ? "SOUND: OFF" : "SOUND: ON");
@@ -581,15 +608,32 @@
             const i = SINK_OPTIONS.indexOf(gameState.sinkDelay);
             setState({ sinkDelay: SINK_OPTIONS[(i + 1) % SINK_OPTIONS.length] }, false);
         });
-        ui.startBtn = await makeButton(host.panel, host.root, "START NOW", '#1a801a', () => {
-            if (!isHost()) return;
+        // Shortens the countdown rather than skipping it, so people still have time to step on or off the pad.
+        ui.startBtn = await makeButton(host.panel, host.root, "START", '#1a801a', () => {
+            if (!isHost() || !inLobby()) return;
             const joined = Object.keys(scene.users).filter(uid => pub()[JOIN_PREFIX + uid] === "1").sort();
-            if (inLobby() && joined.length > 0) startGame(joined);
+            if (joined.length === 0) return;
+            const left = gameState.status === "COUNTDOWN" ? countdownMs() - (now() - phaseStartLocal) : Infinity;
+            if (left > TIMINGS.HOST_COUNTDOWN) setState({ status: "COUNTDOWN", players: joined, winner: null, countdownMs: TIMINGS.HOST_COUNTDOWN });
         });
         await makeButton(host.panel, host.root, "RESET", '#808080', () => {
             if (!isHost()) return;
             setState({ status: "LOBBY", players: [], winner: null });
         });
+
+        // JOIN and SPECTATE pads, each with a floating label
+        for (const [id, pad] of Object.entries(PADS)) {
+            const obj = await new BS.GameObject({ name: `STPad_${id}`, parent: floor, localPosition: v3(pad.x, 0.26, pad.z) }).Async();
+            await obj.AddComponent(new BS.BanterBox({ width: PAD_SIZE, height: 0.03, depth: PAD_SIZE }));
+            await obj.AddComponent(new BS.BanterMaterial({ shaderName: "Unlit/Diffuse", color: v4(pad.color) }));
+            const labelObj = await new BS.GameObject({ name: `STPadLabel_${id}`, parent: obj, localPosition: v3(0, 2.6, PAD_SIZE / 2) }).Async();
+            padLabels[id] = await labelObj.AddComponent(new BS.BanterText({
+                text: id === "join" ? "JOIN" : "SPECTATE",
+                fontSize: 2.5,
+                color: v4(pad.color.map((c, i) => i < 3 ? Math.min(1, c + 0.3) : 1)),
+                horizontalAlignment: BS.HorizontalAlignment.Center
+            }));
+        }
 
         // Scoreboard
         const board = await makePanel("STScoreUI", floor, v3(12, 2.5, 0), v3(0, 90, 0), [500, 470], null, { justifyContent: 'flex-start', alignItems: 'stretch' });
@@ -627,7 +671,7 @@
         const names = players.map(userName).join(", ");
         switch (gameState.status) {
             case "COUNTDOWN": {
-                const left = Math.max(0, Math.ceil((TIMINGS.LOBBY_COUNTDOWN - (t - phaseStartLocal)) / 1000));
+                const left = Math.max(0, Math.ceil((countdownMs() - (t - phaseStartLocal)) / 1000));
                 return `STARTING IN ${left}\n${names}`;
             }
             case "STARTING": {
@@ -643,19 +687,22 @@
             case "GAME_OVER":
                 return gameState.winner ? `${userName(gameState.winner)} WINS!` : "GAME OVER";
             default:
-                return `SINKING TILES\nPress JOIN GAME to play.  ${hostLine}`;
+                return `SINKING TILES\nStand on the green JOIN pad to play.  ${hostLine}`;
         }
     }
 
     function updateUI() {
-        if (!scene || !ui.joinBtn) return;
+        if (!scene || !ui.muteBtn) return;
         const s = statusText();
         ui.statusLabels.forEach((l, i) => setText(l, "status" + i, s));
 
-        const me = localUid();
-        const joined = pub()[JOIN_PREFIX + me] === "1";
-        const inGame = (gameState.players || []).includes(me) && gameState.status !== "LOBBY" && gameState.status !== "COUNTDOWN";
-        setText(ui.joinBtn, "join", inGame ? "IN GAME" : joined ? "LEAVE QUEUE" : "JOIN GAME");
+        const n = Object.keys(scene.users).filter(uid => pub()[JOIN_PREFIX + uid] === "1").length;
+        const who = `${n} player${n === 1 ? "" : "s"} on the pad`;
+        let join = `JOIN\n${who}`;
+        if (gameState.status === "COUNTDOWN") join = `JOIN\nStarting in ${Math.max(0, Math.ceil((countdownMs() - (now() - phaseStartLocal)) / 1000))}\n${who}`;
+        else if (gameState.status !== "LOBBY") join = `JOIN\nnext game\n${who}`;
+        setText(padLabels.join, "padJoin", join);
+        setText(padLabels.spectate, "padSpectate", "SPECTATE\nwatch only");
         setText(ui.layersBtn, "layers", `LAYERS: ${gameState.numLayers}`);
         setText(ui.sizeBtn, "size", `TILES: ${GRID_MODES[gameState.gridMode]?.label || "8x8"}`);
         setText(ui.sinkBtn, "sink", `SINK: ${(gameState.sinkDelay / 1000)}s`);
