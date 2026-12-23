@@ -64,7 +64,7 @@
     let lastJoinSent;          // what we last wrote to JOIN_PREFIX + uid
     const padLabels = {};
 
-    const ui = { statusLabels: [], sizeBtn: null, muteBtn: null, hostObj: null, hostRoot: null, layersBtn: null, sinkBtn: null, startBtn: null, board: null, tabs: {}, tab: "wins", hostVisible: null };
+    const ui = { statusLabels: [], sizeBtn: null, muteBtn: null, hostParent: null, hostObj: null, hostRoot: null, layersBtn: null, sinkBtn: null, startBtn: null, board: null, tabs: {}, tab: "wins" };
     const textCache = new Map();
 
     // --- Utils ---
@@ -546,6 +546,76 @@
         return btn;
     }
 
+    // The host controls exist only for the host: they are built when the player becomes host and
+    // deleted when they stop being it. (Not hidden by shrinking them to nothing: the SDK drops a
+    // panel whose scale is 0, so whoever became host later had no controls.)
+    let hostPanelBusy = false;
+    let hostPanelRetryAt = 0;
+    async function updateHostPanel() {
+        if (!ui.hostParent || hostPanelBusy || isHost() === !!ui.hostObj || now() < hostPanelRetryAt) return;
+        hostPanelBusy = true;
+        try {
+            if (isHost()) await buildHostPanel();
+            else await deleteHostPanel();
+        } catch (e) {
+            console.warn("Sinking Tiles: could not build or delete the host controls", e);
+            hostPanelRetryAt = now() + 5000;
+            await deleteHostPanel().catch(() => { });
+        } finally {
+            hostPanelBusy = false;
+        }
+    }
+    async function deleteHostPanel() {
+        const { hostObj: obj, hostRoot: root } = ui;
+        ui.hostObj = ui.hostRoot = ui.layersBtn = ui.sizeBtn = ui.sinkBtn = ui.startBtn = null;
+        for (const key of ["layers", "size", "sink"]) textCache.delete(key); // new buttons get their text again
+        // The elements first: deleting only the object would leave them in the page's list.
+        if (root) root.Destroy();
+        await new Promise(r => setTimeout(r, 60));
+        if (obj) obj.Destroy();
+    }
+
+    // What the host's buttons say: the settings of the game as it is now.
+    function updateHostButtons() {
+        setText(ui.layersBtn, "layers", `LAYERS: ${gameState.numLayers}`);
+        setText(ui.sizeBtn, "size", `TILES: ${GRID_MODES[gameState.gridMode]?.label || "8x8"}`);
+        setText(ui.sinkBtn, "sink", `SINK: ${(gameState.sinkDelay / 1000)}s`);
+    }
+
+    async function buildHostPanel() {
+        const host = await makePanel("STHostUI", ui.hostParent, v3(0, 2.1, 3), v3(0, 0, 0), [880, 90], null, { flexDirection: 'row' });
+        ui.hostObj = host.obj;
+        ui.hostRoot = host.root;
+        const inLobby = () => gameState.status === "LOBBY" || gameState.status === "COUNTDOWN";
+        ui.layersBtn = await makeButton(host.panel, host.root, "LAYERS: 3", '#1180cc', () => {
+            if (!isHost() || !inLobby()) return;
+            const i = LAYER_OPTIONS.indexOf(gameState.numLayers);
+            setState({ numLayers: LAYER_OPTIONS[(i + 1) % LAYER_OPTIONS.length] }, false);
+        });
+        ui.sizeBtn = await makeButton(host.panel, host.root, "TILES: 8x8", '#7a3dcc', () => {
+            if (!isHost() || !inLobby()) return;
+            setState({ gridMode: gameState.gridMode === "small" ? "normal" : "small" }, false);
+        });
+        ui.sinkBtn = await makeButton(host.panel, host.root, "SINK: 0.7s", '#cc7a11', () => {
+            if (!isHost() || !inLobby()) return;
+            const i = SINK_OPTIONS.indexOf(gameState.sinkDelay);
+            setState({ sinkDelay: SINK_OPTIONS[(i + 1) % SINK_OPTIONS.length] }, false);
+        });
+        // Shortens the countdown rather than skipping it, so people still have time to step on or off the pad.
+        ui.startBtn = await makeButton(host.panel, host.root, "START", '#1a801a', () => {
+            if (!isHost() || !inLobby()) return;
+            const joined = Object.keys(scene.users).filter(uid => pub()[JOIN_PREFIX + uid] === "1").sort();
+            if (joined.length === 0) return;
+            const left = gameState.status === "COUNTDOWN" ? countdownMs() - (now() - phaseStartLocal) : Infinity;
+            if (left > TIMINGS.HOST_COUNTDOWN) setState({ status: "COUNTDOWN", players: joined, winner: null, countdownMs: TIMINGS.HOST_COUNTDOWN });
+        });
+        await makeButton(host.panel, host.root, "RESET", '#808080', () => {
+            if (!isHost()) return;
+            setState({ status: "LOBBY", players: [], winner: null });
+        });
+        updateHostButtons();
+    }
+
     async function buildLobby() {
         const floor = await new BS.GameObject({ name: "STLobby", localPosition: v3(LOBBY.x, LOBBY.y - 0.3, LOBBY.z) }).Async();
         await floor.AddComponent(new BS.BanterBox({ width: 30, height: 0.5, depth: 30 }));
@@ -589,37 +659,8 @@
             }
         });
 
-        // Host controls (hidden unless you're the host)
-        const host = await makePanel("STHostUI", floor, v3(0, 2.1, 3), v3(0, 0, 0), [880, 90], null, { flexDirection: 'row' });
-        ui.hostObj = host.obj;
-        ui.hostRoot = host.root;
-        const inLobby = () => gameState.status === "LOBBY" || gameState.status === "COUNTDOWN";
-        ui.layersBtn = await makeButton(host.panel, host.root, "LAYERS: 3", '#1180cc', () => {
-            if (!isHost() || !inLobby()) return;
-            const i = LAYER_OPTIONS.indexOf(gameState.numLayers);
-            setState({ numLayers: LAYER_OPTIONS[(i + 1) % LAYER_OPTIONS.length] }, false);
-        });
-        ui.sizeBtn = await makeButton(host.panel, host.root, "TILES: 8x8", '#7a3dcc', () => {
-            if (!isHost() || !inLobby()) return;
-            setState({ gridMode: gameState.gridMode === "small" ? "normal" : "small" }, false);
-        });
-        ui.sinkBtn = await makeButton(host.panel, host.root, "SINK: 0.7s", '#cc7a11', () => {
-            if (!isHost() || !inLobby()) return;
-            const i = SINK_OPTIONS.indexOf(gameState.sinkDelay);
-            setState({ sinkDelay: SINK_OPTIONS[(i + 1) % SINK_OPTIONS.length] }, false);
-        });
-        // Shortens the countdown rather than skipping it, so people still have time to step on or off the pad.
-        ui.startBtn = await makeButton(host.panel, host.root, "START", '#1a801a', () => {
-            if (!isHost() || !inLobby()) return;
-            const joined = Object.keys(scene.users).filter(uid => pub()[JOIN_PREFIX + uid] === "1").sort();
-            if (joined.length === 0) return;
-            const left = gameState.status === "COUNTDOWN" ? countdownMs() - (now() - phaseStartLocal) : Infinity;
-            if (left > TIMINGS.HOST_COUNTDOWN) setState({ status: "COUNTDOWN", players: joined, winner: null, countdownMs: TIMINGS.HOST_COUNTDOWN });
-        });
-        await makeButton(host.panel, host.root, "RESET", '#808080', () => {
-            if (!isHost()) return;
-            setState({ status: "LOBBY", players: [], winner: null });
-        });
+        ui.hostParent = floor;
+        await updateHostPanel();
 
         // JOIN and SPECTATE pads, each with a floating label
         for (const [id, pad] of Object.entries(PADS)) {
@@ -703,21 +744,9 @@
         else if (gameState.status !== "LOBBY") join = `JOIN\nnext game\n${who}`;
         setText(padLabels.join, "padJoin", join);
         setText(padLabels.spectate, "padSpectate", "SPECTATE\nwatch only");
-        setText(ui.layersBtn, "layers", `LAYERS: ${gameState.numLayers}`);
-        setText(ui.sizeBtn, "size", `TILES: ${GRID_MODES[gameState.gridMode]?.label || "8x8"}`);
-        setText(ui.sinkBtn, "sink", `SINK: ${(gameState.sinkDelay / 1000)}s`);
+        updateHostButtons();
 
-        const host = isHost();
-        if (ui.hostVisible !== host && ui.hostObj) {
-            ui.hostVisible = host;
-            // Moving + scaling is more reliable than SetActive for BanterUI (same as Drop).
-            const tr = ui.hostObj.GetComponent(BS.CT.Transform);
-            if (tr) {
-                tr.localPosition = host ? v3(0, 2.1, 3) : v3(0, -100, 0);
-                tr.localScale = host ? v3(1, 1, 1) : v3(0, 0, 0);
-            }
-            ui.hostRoot.SetStyles({ display: host ? 'flex' : 'none' });
-        }
+        updateHostPanel();
         updateScoreboard();
     }
 
