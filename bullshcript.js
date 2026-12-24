@@ -58,6 +58,17 @@
     let arrived = false;       // seen standing in the arena since the teleport this game
     let activeStartLocal = 0;
     let creditedWinGame = 0;
+    let teleportedAt = 0;      // when this game's teleport onto the tiles was sent (0 = still building them)
+    let lastSentBack = 0;
+
+    // The room's saved game reaches the page a moment after it loads. Until it has, nothing may be
+    // written: a CLAIM HOST click in that time used to replace a running game with an empty lobby.
+    let started = false;       // the first sync has run
+    let stateSeen = false;     // the room's saved values have arrived
+    let localSince = 0;        // when this player was first known (an empty room may send nothing)
+    let firstSave = true;      // no saved game has been read yet
+    let rejoinedGame = 0;      // the game this player was in before the page reloaded
+    const canAct = () => started && (stateSeen || !!pub()[STATE_KEY] || now() - localSince > 5000);
     let isMuted = false;
     let audio = null;
 
@@ -101,6 +112,11 @@
         if (scene) return;
         scene = BS.BanterScene.GetInstance();
         console.log("Sinking Tiles: starting");
+        scene.On("space-state-changed", (e) => {
+            // The whole room at once, not one value (which could be the echo of something we wrote).
+            const c = (e && e.detail && e.detail.changes) || [];
+            if (!c.length || c[0].isPublic === undefined) stateSeen = true;
+        });
 
         const settings = new BS.SceneSettings();
         settings.EnableTeleport = false;
@@ -144,12 +160,26 @@
         });
         scene.On("space-state-changed", () => sync());
 
+        // Someone who left while on the JOIN pad isn't on it any more. Without this they counted as
+        // joined again the moment they came back.
+        scene.On("user-left", (e) => {
+            const uid = e && e.detail && e.detail.uid;
+            // (the player list is updated just after this event)
+            setTimeout(() => {
+                if (uid && !scene.users[uid] && isHost() && canAct() && pub()[JOIN_PREFIX + uid] === "1") scene.SetPublicSpaceProps({ [JOIN_PREFIX + uid]: "0" });
+            }, 0);
+        });
+
         while (!localUid()) await new Promise(r => setTimeout(r, 300));
+        localSince = now();
+        lastJoinSent = "0";
+        scene.SetPublicSpaceProps({ [JOIN_PREFIX + localUid()]: "0" });
 
         scene.TeleportTo(v3(LOBBY.x, LOBBY.y, LOBBY.z), 0, true);
         sync();
+        started = true;
         setInterval(tick, 100);
-        setInterval(() => { if (isHost()) hostTick(); }, 250);
+        setInterval(() => { if (isHost() && canAct()) hostTick(); }, 250);
         setInterval(updateUI, 250);
         console.log("Sinking Tiles: ready");
     }
@@ -280,7 +310,10 @@
         return null;
     }
 
-    const toSpectate = () => scene.TeleportTo(v3(SPECTATE_POS.x, SPECTATE_POS.y, SPECTATE_POS.z), 0, true);
+    const toSpectate = () => {
+        lastSentBack = now();
+        scene.TeleportTo(v3(SPECTATE_POS.x, SPECTATE_POS.y, SPECTATE_POS.z), 0, true);
+    };
 
     function tick() {
         const me = localUid();
@@ -307,7 +340,7 @@
             // Position updates lag the teleport, so only judge falls once you've been seen up there.
             if (!arrived) {
                 if (inside && localPose.y > bottom) arrived = true;
-                else if (gameState.status === "ACTIVE" && now() - activeStartLocal > 5000) localOut("never reached the arena");
+                else if (gameState.status === "ACTIVE" && now() - Math.max(activeStartLocal, teleportedAt) > (teleportedAt ? 5000 : 30000)) localOut("never reached the arena");
                 return;
             }
             if (localPose.y < bottom - 4) {
@@ -320,6 +353,10 @@
             }
         } else if (localPose.y < -20) {
             // Anyone falling for any other reason goes back to the lobby.
+            toSpectate();
+        } else if (!playing && gameState.status !== "GAME_OVER" && now() - lastSentBack > 3000 &&
+            Math.abs(localPose.x) < HALF && Math.abs(localPose.z) < HALF && localPose.y > layerTopY(LAYER_OPTIONS[LAYER_OPTIONS.length - 1] - 1)) {
+            // Still up on the tiles but not in the game (e.g. the end of the last one was missed).
             toSpectate();
         }
     }
@@ -351,13 +388,18 @@
     }
 
     // --- Shared state ---
+    // The game as it will be once our last write is confirmed, so a second quick click on the host's
+    // buttons adds to the first instead of undoing it.
+    const latest = () => hostPending && hostPending.next && (gameState.rev || 0) < hostPending.rev && now() - hostPending.at < 3000 ? hostPending.next : gameState;
+
     // newPhase=false changes settings/players without restarting the current phase's timer.
     function setState(patch, newPhase = true) {
-        const next = { ...gameState, ...patch, rev: (gameState.rev || 0) + 1 };
-        if (newPhase) next.phaseId = (gameState.phaseId || 0) + 1;
+        const base = latest();
+        const next = { ...base, ...patch, rev: (base.rev || 0) + 1 };
+        if (newPhase) next.phaseId = (base.phaseId || 0) + 1;
         // Every write is built from the last state the server confirmed, so wait for this one
         // to come back before the host decides anything else (the old version raced here).
-        hostPending = { rev: next.rev, at: now() };
+        hostPending = { rev: next.rev, at: now(), next };
         scene.SetPublicSpaceProps({ [STATE_KEY]: JSON.stringify(next) });
     }
 
@@ -371,6 +413,10 @@
                 const prev = gameState;
                 if (!SINK_OPTIONS.includes(s.sinkDelay)) s.sinkDelay = 700; // old saved values (0.3s / 1.5s)
                 gameState = s;
+                if (firstSave) {
+                    firstSave = false;
+                    rejoin(s);
+                }
                 if (s.numLayers !== prev.numLayers || s.gridMode !== prev.gridMode || grid().built < s.numLayers) ensureGrid();
                 if (s.phaseId !== lastPhaseId) {
                     lastPhaseId = s.phaseId;
@@ -382,7 +428,8 @@
         // Tiles other players sank this game.
         if (gameState.status === "ACTIVE" || gameState.status === "GAME_OVER") {
             for (const key of Object.keys(p)) {
-                if (!key.startsWith(SUNK_PREFIX) || key === SUNK_PREFIX + localUid()) continue;
+                // (your own are already sunk here, unless you sank them before a reload)
+                if (!key.startsWith(SUNK_PREFIX) || (key === SUNK_PREFIX + localUid() && mySunkGame === gameState.gameId)) continue;
                 let d = null;
                 try { d = JSON.parse(p[key]); } catch (e) { }
                 if (d && d.g === gameState.gameId && Array.isArray(d.t)) d.t.forEach(i => sinkTile(i, false));
@@ -391,28 +438,46 @@
         updateUI();
     }
 
-    async function onPhase(prev, s) {
+    // The first saved game this page reads. If you were in it, you reloaded or came back: you're standing
+    // in the lobby, so you're out of it (you used to count as still standing, and could even win).
+    function rejoin(s) {
+        const me = localUid();
+        if (!["STARTING", "ACTIVE", "GAME_OVER"].includes(s.status) || !(s.players || []).includes(me)) return;
+        rejoinedGame = s.gameId;
+        wasOut = true;
+        if (s.status !== "GAME_OVER" && pub()[OUT_PREFIX + me] !== String(s.gameId)) scene.SetPublicSpaceProps({ [OUT_PREFIX + me]: String(s.gameId) });
+    }
+
+    // Put this player on the tiles, once they are all there (the host may just have changed the tile
+    // size or added layers).
+    async function enterArena(s) {
+        await ensureGrid();
+        if (gameState.gameId !== s.gameId || !["STARTING", "ACTIVE"].includes(gameState.status) || wasOut) return;
+        const g = grid();
+        const spot = spawnSpot(g, s.players.indexOf(localUid()));
+        const c = tileCentre(g, spot.x, spot.z);
+        const yaw = ((Math.atan2(-c.x, -c.z) * 180 / Math.PI) + 360) % 360; // face the middle
+        teleportedAt = now();
+        scene.TeleportTo(v3(c.x, layerTopY(0) + 0.3, c.z), yaw, true);
+    }
+
+    function onPhase(prev, s) {
         const me = localUid();
         const playing = (s.players || []).includes(me);
 
-        if (s.status === "STARTING" && s.gameId !== prev.gameId) {
+        // (ACTIVE too: the short STARTING phase can be missed on a bad connection)
+        if ((s.status === "STARTING" || s.status === "ACTIVE") && s.gameId !== prev.gameId && s.gameId !== rejoinedGame) {
             resetTiles();
             wasOut = false;
             outsideSince = 0;
             arrived = false;
             mySunk = [];
             mySunkGame = s.gameId;
-            if (playing) {
-                const i = s.players.indexOf(me);
-                const g = grid();
-                const spot = spawnSpot(g, i);
-                const c = tileCentre(g, spot.x, spot.z);
-                const yaw = ((Math.atan2(-c.x, -c.z) * 180 / Math.PI) + 360) % 360; // face the middle
-                scene.TeleportTo(v3(c.x, layerTopY(0) + 0.3, c.z), yaw, true);
-            }
+            teleportedAt = 0;
+            if (playing) enterArena(s);
             play();
         }
-        if (s.status === "ACTIVE" && prev.status !== "ACTIVE") {
+        if (s.status === "ACTIVE" && (prev.status !== "ACTIVE" || prev.gameId !== s.gameId)) {
             activeStartLocal = now();
             play();
         }
@@ -427,7 +492,8 @@
             }
         }
         if (s.status === "LOBBY" && prev.status !== "LOBBY") {
-            if ((prev.players || []).includes(me) && !wasOut) toSpectate();
+            // Only from the tiles: during a countdown you're still in the lobby.
+            if (prev.status !== "COUNTDOWN" && (prev.players || []).includes(me) && !wasOut) toSpectate();
             activeStartLocal = 0;
             resetTiles();
         }
@@ -538,9 +604,10 @@
             marginRight: '6px', marginLeft: '6px', paddingTop: '0px', paddingRight: '14px', paddingBottom: '0px', paddingLeft: '14px',
             ...(styles || {})
         });
+        btn._stColor = color; // what it goes back to after a click
         btn.OnClick(() => {
             btn.SetStyles({ backgroundColor: '#555555' });
-            setTimeout(() => btn.SetStyles({ backgroundColor: color }), 150);
+            setTimeout(() => btn.SetStyles({ backgroundColor: btn._stColor }), 150);
             handler();
         });
         return btn;
@@ -552,7 +619,7 @@
     let hostPanelBusy = false;
     let hostPanelRetryAt = 0;
     async function updateHostPanel() {
-        if (!ui.hostParent || hostPanelBusy || isHost() === !!ui.hostObj || now() < hostPanelRetryAt) return;
+        if (!ui.hostParent || hostPanelBusy || (isHost() && canAct()) === !!ui.hostObj || now() < hostPanelRetryAt) return;
         hostPanelBusy = true;
         try {
             if (isHost()) await buildHostPanel();
@@ -589,16 +656,16 @@
         const inLobby = () => gameState.status === "LOBBY" || gameState.status === "COUNTDOWN";
         ui.layersBtn = await makeButton(host.panel, host.root, "LAYERS: 3", '#1180cc', () => {
             if (!isHost() || !inLobby()) return;
-            const i = LAYER_OPTIONS.indexOf(gameState.numLayers);
+            const i = LAYER_OPTIONS.indexOf(latest().numLayers);
             setState({ numLayers: LAYER_OPTIONS[(i + 1) % LAYER_OPTIONS.length] }, false);
         });
         ui.sizeBtn = await makeButton(host.panel, host.root, "TILES: 8x8", '#7a3dcc', () => {
             if (!isHost() || !inLobby()) return;
-            setState({ gridMode: gameState.gridMode === "small" ? "normal" : "small" }, false);
+            setState({ gridMode: latest().gridMode === "small" ? "normal" : "small" }, false);
         });
         ui.sinkBtn = await makeButton(host.panel, host.root, "SINK: 0.7s", '#cc7a11', () => {
             if (!isHost() || !inLobby()) return;
-            const i = SINK_OPTIONS.indexOf(gameState.sinkDelay);
+            const i = SINK_OPTIONS.indexOf(latest().sinkDelay);
             setState({ sinkDelay: SINK_OPTIONS[(i + 1) % SINK_OPTIONS.length] }, false);
         });
         // Shortens the countdown rather than skipping it, so people still have time to step on or off the pad.
@@ -640,7 +707,7 @@
             "- Tiles: big 8x8 tiles or small 12x12 tiles.\n" +
             "- Sink: how fast a stepped-on tile drops.\n" +
             "- Start: cut the countdown to 5 seconds.  Reset: end the game.\n" +
-            "- Claim Host: take over if the host has left.",
+            "- Claim Host: take over if nobody has claimed it, or the host has left.",
             { fontSize: '18px' });
         addInfoButton({ panel: rules.panel, root: rules.root, anchor: rules.obj, panelPixels: [630, 430], mount: { parent: floor, position: [-12, 2.7, 0], parentScale: 1 } });
 
@@ -651,6 +718,7 @@
             setText(ui.muteBtn, "mute", isMuted ? "SOUND: OFF" : "SOUND: ON");
         });
         await makeButton(controls.panel, controls.root, "CLAIM HOST", '#e69900', () => {
+            if (!canAct()) return;
             const me = scene.localUser;
             const claimed = gameState.host && scene.users[gameState.host];
             if (!claimed || me.isSpaceAdmin) {
@@ -684,7 +752,10 @@
         for (const [id, label] of [["wins", "MOST WINS"], ["survival", "BEST TIME"], ["falls", "MOST FALLS"]]) {
             ui.tabs[id] = await makeButton(board.panel, tabsRow, label, id === ui.tab ? '#0080ff' : '#333333', () => {
                 ui.tab = id;
-                for (const k of Object.keys(ui.tabs)) ui.tabs[k].SetStyles({ backgroundColor: k === id ? '#0080ff' : '#333333' });
+                for (const k of Object.keys(ui.tabs)) {
+                    ui.tabs[k]._stColor = k === id ? '#0080ff' : '#333333';
+                    ui.tabs[k].SetStyles({ backgroundColor: ui.tabs[k]._stColor });
+                }
                 updateScoreboard();
             }, { height: '44px', fontSize: '15px' });
         }
